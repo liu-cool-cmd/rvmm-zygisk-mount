@@ -26,7 +26,7 @@ jobs:
           COMMON_FLAGS="-shared -fPIC -std=c++17 -O2 -Wall -Wextra -Werror \
             -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables \
             -ffunction-sections -fdata-sections -fvisibility=hidden \
-            -Wl,--gc-sections -Wl,-s -llog"
+            -nostdlib++ -Wl,--as-needed -Wl,--gc-sections -Wl,-s -llog"
 
           "$TOOLCHAIN/aarch64-linux-android21-clang++" $COMMON_FLAGS zygisk/jni/module.cpp -o out/arm64-v8a.so
           "$TOOLCHAIN/armv7a-linux-androideabi21-clang++" $COMMON_FLAGS zygisk/jni/module.cpp -o out/armeabi-v7a.so
