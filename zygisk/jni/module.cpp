@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
@@ -15,27 +16,84 @@
 #define ARR_LEN(a) (sizeof(a) / (sizeof((a)[0])))
 #define LOGD(fmt, ...) \
     __android_log_print(ANDROID_LOG_DEBUG, "rvmm-zygisk-mount", "[%d] " fmt, __LINE__, ##__VA_ARGS__)
+#define LOGW(fmt, ...) \
+    __android_log_print(ANDROID_LOG_WARN, "rvmm-zygisk-mount", "[%d] " fmt, __LINE__, ##__VA_ARGS__)
 
 #define likely(x) __builtin_expect(!!(x), 1)
 #define unlikely(x) __builtin_expect(!!(x), 0)
 
+enum : uint8_t {
+    CMD_DONE = 0,
+    CMD_UNSHARE = 1,
+};
+
+enum class NsState {
+    Isolated,
+    SharedWithParent,
+    Error,
+};
+
+static bool writeFull(int fd, const void* buf, size_t len) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = write(fd, p + sent, len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += static_cast<size_t>(w);
+    }
+    return true;
+}
+
+static bool readFull(int fd, void* buf, size_t len) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, p + got, len - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
 static bool sendProcInfo(int fd, const char* proc) {
     pid_t pid = getpid();
+    size_t len = strlen(proc);
+    if (unlikely(len == 0 || len >= UINT8_MAX)) return false;
 
-    ssize_t w;
-    w = write(fd, &pid, sizeof(pid));
-    if (unlikely(w < (ssize_t)sizeof(pid))) {
-        LOGD("ERROR write pid (w=%d): %s", (int)w, strerror(errno));
+    uint8_t proc_len = static_cast<uint8_t>(len);
+    if (unlikely(!writeFull(fd, &pid, sizeof(pid)))) {
+        LOGD("ERROR write pid: %s", strerror(errno));
+        return false;
+    }
+    if (unlikely(!writeFull(fd, &proc_len, sizeof(proc_len)))) {
+        LOGD("ERROR write proc_len: %s", strerror(errno));
+        return false;
+    }
+    if (unlikely(!writeFull(fd, proc, proc_len))) {
+        LOGD("ERROR write proc: %s", strerror(errno));
         return false;
     }
 
-    ssize_t proc_len = strlen(proc) + 1;
-    w = write(fd, proc, proc_len);
-    if (unlikely(w < proc_len)) {
-        LOGD("ERROR write proc (w=%d): %s", (int)w, strerror(errno));
+    return true;
+}
+
+static bool isolateMountNs() {
+    if (unlikely(unshare(CLONE_NEWNS) != 0)) {
+        LOGD("ERROR unshare(CLONE_NEWNS): %s", strerror(errno));
         return false;
     }
-
+    if (unlikely(mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr) != 0)) {
+        LOGD("ERROR remount / MS_SLAVE: %s", strerror(errno));
+        return false;
+    }
     return true;
 }
 
@@ -52,12 +110,30 @@ class RVMMZygiskMount : public zygisk::ModuleBase {
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs* args) override {
+        if (unlikely(args->nice_name == nullptr)) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
         const char* proc = env->GetStringUTFChars(args->nice_name, NULL);
+        if (unlikely(proc == nullptr)) {
+            api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
 
         int fd = api->connectCompanion();
-        sendProcInfo(fd, proc);
+        if (fd >= 0 && sendProcInfo(fd, proc)) {
+            uint8_t cmd = CMD_DONE;
+            while (readFull(fd, &cmd, sizeof(cmd))) {
+                if (cmd == CMD_UNSHARE) {
+                    uint8_t ack = isolateMountNs() ? 1 : 0;
+                    if (!writeFull(fd, &ack, sizeof(ack)) || ack == 0) break;
+                } else {
+                    break;
+                }
+            }
+        }
 
-        close(fd);
+        if (fd >= 0) close(fd);
         env->ReleaseStringUTFChars(args->nice_name, proc);
         api->setOption(zygisk::DLCLOSE_MODULE_LIBRARY);
     }
@@ -130,6 +206,57 @@ defer:
     return buf;
 }
 
+static pid_t getParentPid(pid_t pid) {
+    char status_path[64];
+    snprintf(status_path, ARR_LEN(status_path), "/proc/%d/status", pid);
+
+    FILE* fp = fopen(status_path, "r");
+    if (unlikely(fp == nullptr)) {
+        LOGD("ERROR fopen(%s): %s", status_path, strerror(errno));
+        return -1;
+    }
+
+    pid_t ppid = -1;
+    char line[128];
+    while (fgets(line, sizeof(line), fp) != nullptr) {
+        if (strncmp(line, "PPid:", 5) == 0) {
+            char* end = nullptr;
+            long val = strtol(line + 5, &end, 10);
+            if (end != line + 5 && val > 0) ppid = static_cast<pid_t>(val);
+            break;
+        }
+    }
+    fclose(fp);
+    return ppid;
+}
+
+static NsState checkMountNsIsolation(pid_t pid) {
+    pid_t ppid = getParentPid(pid);
+    if (unlikely(ppid <= 1 || ppid == pid)) {
+        LOGD("ERROR invalid ppid=%d for pid=%d", ppid, pid);
+        return NsState::Error;
+    }
+
+    char child_ns[64], parent_ns[64];
+    snprintf(child_ns, ARR_LEN(child_ns), "/proc/%d/ns/mnt", pid);
+    snprintf(parent_ns, ARR_LEN(parent_ns), "/proc/%d/ns/mnt", ppid);
+
+    struct stat child_st{}, parent_st{};
+    if (unlikely(stat(child_ns, &child_st) != 0)) {
+        LOGD("ERROR stat(%s): %s", child_ns, strerror(errno));
+        return NsState::Error;
+    }
+    if (unlikely(stat(parent_ns, &parent_st) != 0)) {
+        LOGD("ERROR stat(%s): %s", parent_ns, strerror(errno));
+        return NsState::Error;
+    }
+
+    if (child_st.st_dev == parent_st.st_dev && child_st.st_ino == parent_st.st_ino) {
+        return NsState::SharedWithParent;
+    }
+    return NsState::Isolated;
+}
+
 static bool injectMount(const char* src, const char* dst, pid_t pid) {
     char ns_path[64];
     snprintf(ns_path, ARR_LEN(ns_path), "/proc/%d/ns/mnt", pid);
@@ -155,52 +282,84 @@ static bool injectMount(const char* src, const char* dst, pid_t pid) {
     return true;
 }
 
-static bool receiveProcInfo(int fd, const char** src, const char** dst, pid_t* pid, char* procs_map) {
-    ssize_t r;
-
-    r = read(fd, pid, sizeof(*pid));
-    if (unlikely(r < (ssize_t)sizeof(*pid))) {
-        LOGD("ERROR read pid (r=%d): %s", (int)r, strerror(errno));
+static bool receiveProcInfo(int fd, const char** src, const char** dst, pid_t* pid, char* procs_map, bool* matched) {
+    *matched = false;
+    if (unlikely(!readFull(fd, pid, sizeof(*pid)))) {
+        LOGD("ERROR read pid: %s", strerror(errno));
         return false;
     }
 
     uint8_t proc_len = 0;
-    char proc[UINT8_MAX];
-    for (;;) {
-        r = read(fd, proc + proc_len, sizeof(proc) - proc_len);
-        if (r == 0) {
-            break;
-        } else if (unlikely(r < 0)) {
-            LOGD("ERROR read (r=%d): %s", (int)r, strerror(errno));
-            return false;
-        } else {
-            proc_len += r;
-        }
+    if (unlikely(!readFull(fd, &proc_len, sizeof(proc_len)))) {
+        LOGD("ERROR read proc_len: %s", strerror(errno));
+        return false;
     }
-    if (!getMountSrcDst(procs_map, proc, proc_len - 1, src, dst)) return false;
+    if (unlikely(proc_len == 0 || proc_len >= UINT8_MAX)) {
+        LOGD("ERROR invalid proc_len=%u", proc_len);
+        return false;
+    }
+
+    char proc[UINT8_MAX];
+    if (unlikely(!readFull(fd, proc, proc_len))) {
+        LOGD("ERROR read proc: %s", strerror(errno));
+        return false;
+    }
+    proc[proc_len] = '\0';
+
+    if (!getMountSrcDst(procs_map, proc, proc_len, src, dst)) return true;
+    *matched = true;
     LOGD("%s: %s -> %s", proc, *src, *dst);
     return true;
 }
 
 static void companionHandler(int fd) {
+    uint8_t done = CMD_DONE;
     char* procs_map = readFileToNullStr("/data/adb/modules/rvmm-zygisk-mount/procs_map");
-    if (procs_map == nullptr) return;
+    if (procs_map == nullptr) {
+        (void)writeFull(fd, &done, sizeof(done));
+        return;
+    }
 
     const char *src, *dst;
     pid_t pid;
-    if (!receiveProcInfo(fd, &src, &dst, &pid, procs_map)) return;
-
-    pid_t child = fork();
-    if (child == 0) {
-        injectMount(src, dst, pid);
-        exit(0);
-    } else if (child == -1) {
-        LOGD("ERROR fork: %s", strerror(errno));
-    } else {
-        int s;
-        waitpid(child, &s, 0);
+    bool matched = false;
+    bool ok = receiveProcInfo(fd, &src, &dst, &pid, procs_map, &matched);
+    if (!ok || !matched) {
+        if (ok) (void)writeFull(fd, &done, sizeof(done));
+        free(procs_map);
+        return;
     }
 
+    NsState state = checkMountNsIsolation(pid);
+    if (state == NsState::SharedWithParent) {
+        uint8_t cmd = CMD_UNSHARE;
+        uint8_t ack = 0;
+        if (!writeFull(fd, &cmd, sizeof(cmd)) || !readFull(fd, &ack, sizeof(ack)) || ack != 1) {
+            LOGW("WARNING pid=%d failed to isolate mount ns; falling back to mounting anyway (may leak to parent ns)", pid);
+            goto do_mount;
+        }
+        state = checkMountNsIsolation(pid);
+    }
+    if (state != NsState::Isolated) {
+        LOGW("WARNING mount ns isolation not verified for pid=%d (state=%d); falling back to mounting anyway (may leak to parent ns)",
+             pid, static_cast<int>(state));
+    }
+
+do_mount:
+    {
+        pid_t child = fork();
+        if (child == 0) {
+            injectMount(src, dst, pid);
+            exit(0);
+        } else if (child == -1) {
+            LOGD("ERROR fork: %s", strerror(errno));
+        } else {
+            int s;
+            waitpid(child, &s, 0);
+        }
+    }
+
+    (void)writeFull(fd, &done, sizeof(done));
     free(procs_map);
 }
 
